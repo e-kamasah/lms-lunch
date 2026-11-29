@@ -37,3 +37,8 @@ output "dev_ec2_public_dns" {
   description = "Public DNS of the Dev EC2 instance"
   value       = module.ec2.public_dns
 }
+
+output "github_actions_role_arn" {
+  description = "IAM role ARN used by GitHub Actions for Dev deployments"
+  value       = module.github_actions.role_arn
+}

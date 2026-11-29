@@ -29,6 +29,9 @@ data "aws_ecr_repository" "lms_app" {
   name = "lms-app"
 }
 
+
+
+
 module "ec2" {
   source = "../../modules/ec2"
 
@@ -39,4 +42,15 @@ module "ec2" {
   security_group_id     = module.security_group.security_group_id
   instance_profile_name = module.ec2_iam.instance_profile_name
 
+}
+
+module "github_actions" {
+  source = "../../modules/github_actions"
+
+  role_name         = "lms-github-actions-dev-role"
+  github_repository = "e-kamasah/lms-lunch"
+  github_branch     = "release/dev"
+
+  ecr_repository_arn = data.aws_ecr_repository.lms_app.arn
+  ec2_instance_id    = module.ec2.instance_id
 }
