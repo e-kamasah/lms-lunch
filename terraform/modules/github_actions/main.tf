@@ -1,6 +1,8 @@
 
 data "aws_caller_identity" "current" {}
 
+data "aws_region" "current" {}
+
 resource "aws_iam_role" "this" {
   name = var.role_name
 
@@ -19,17 +21,16 @@ resource "aws_iam_role" "this" {
 
         Condition = {
           StringEquals = {
-  "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-  "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:ref:refs/heads/${var.github_branch}"
-}
+            "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+
+            # Immutable GitHub repository identity
+            "token.actions.githubusercontent.com:sub" = "repo:e-kamasah@108403490/lms-lunch@1460461094:ref:refs/heads/release/dev"
+          }
         }
       }
     ]
   })
 }
-
-
-data "aws_region" "current" {}
 
 resource "aws_iam_role_policy" "deployment" {
   name = "${var.role_name}-deployment"
@@ -55,6 +56,7 @@ resource "aws_iam_role_policy" "deployment" {
 
         Action = [
           "ecr:BatchCheckLayerAvailability",
+          "ecr:BatchGetImage",
           "ecr:CompleteLayerUpload",
           "ecr:InitiateLayerUpload",
           "ecr:PutImage",
@@ -62,6 +64,16 @@ resource "aws_iam_role_policy" "deployment" {
         ]
 
         Resource = var.ecr_repository_arn
+      },
+            {
+        Sid    = "EC2Discovery"
+        Effect = "Allow"
+
+        Action = [
+          "ec2:DescribeInstances"
+        ]
+
+        Resource = "*"
       },
       {
         Sid    = "SSMDeployment"
