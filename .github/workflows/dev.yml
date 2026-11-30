@@ -37,6 +37,15 @@ jobs:
       - name: Build application
         run: npm run build
 
+      # Upload the validated React build
+      - name: Upload production build
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-build
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
   # =======================================
   # CD: Build and deploy to Dev
   # =======================================
@@ -53,6 +62,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # Download the exact build produced by CI
+      - name: Download production build
+        uses: actions/download-artifact@v4
+        with:
+          name: production-build
+          path: dist/
 
       # -----------------------------------
       # GitHub run context
@@ -84,7 +100,7 @@ jobs:
         uses: aws-actions/amazon-ecr-login@v2
 
       # -----------------------------------
-      # Build Docker image
+      # Build Docker image from CI artifact
       # -----------------------------------
       - name: Build Docker image
         env:
