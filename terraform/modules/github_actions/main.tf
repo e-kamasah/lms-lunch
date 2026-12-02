@@ -24,7 +24,7 @@ resource "aws_iam_role" "this" {
             "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
 
             # Immutable GitHub repository identity
-            "token.actions.githubusercontent.com:sub" = "repo:e-kamasah@108403490/lms-lunch@1460461094:ref:refs/heads/release/dev"
+            "token.actions.githubusercontent.com:sub" = "repo:e-kamasah@108403490/lms-lunch@1460461094:ref:refs/heads/${var.github_branch}"
           }
         }
       }
