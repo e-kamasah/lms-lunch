@@ -1,0 +1,230 @@
+
+name: Staging CI/CD Pipeline
+
+on:
+  pull_request:
+    branches:
+      - release/staging
+
+  push:
+    branches:
+      - release/staging
+
+jobs:
+  # =======================================
+  # CI: Validate the application
+  # =======================================
+  ci:
+    name: Validate Application
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run lint
+        run: npm run lint
+
+      - name: Build application
+        run: npm run build
+
+      # Upload the validated React build
+      - name: Upload production build
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-build
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # =======================================
+  # CD: Build and deploy to Staging
+  # =======================================
+  deploy:
+    name: Build and Deploy to Staging
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release/staging'
+    needs: ci
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Download the exact build produced by CI
+      - name: Download production build
+        uses: actions/download-artifact@v4
+        with:
+          name: production-build
+          path: dist/
+
+      # -----------------------------------
+      # GitHub run context
+      # -----------------------------------
+      - name: Show GitHub run context
+        run: |
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Ref: $GITHUB_REF"
+          echo "Event: $GITHUB_EVENT_NAME"
+          echo "Actor: $GITHUB_ACTOR"
+
+      # -----------------------------------
+      # AWS authentication
+      # -----------------------------------
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN_STAGING }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      # -----------------------------------
+      # ECR authentication
+      # -----------------------------------
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # -----------------------------------
+      # Build Docker image from CI artifact
+      # -----------------------------------
+      - name: Build Docker image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build \
+            -t "$ECR_REGISTRY/lms-app:$IMAGE_TAG" \
+            .
+
+      # -----------------------------------
+      # Push Docker image to ECR
+      # -----------------------------------
+      - name: Push Docker image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker push "$ECR_REGISTRY/lms-app:$IMAGE_TAG"
+
+      # -----------------------------------
+      # Discover current Staging EC2 instance
+      # -----------------------------------
+      - name: Discover Staging EC2 instance
+        run: |
+          INSTANCE_IDS=$(aws ec2 describe-instances \
+            --filters \
+              "Name=tag:Name,Values=lms-staging-ec2" \
+              "Name=instance-state-name,Values=running" \
+            --query 'Reservations[].Instances[].InstanceId' \
+            --output json)
+
+          INSTANCE_COUNT=$(echo "$INSTANCE_IDS" | jq 'length')
+
+          if [ "$INSTANCE_COUNT" -ne 1 ]; then
+            echo "Expected exactly one running Staging EC2 instance."
+            echo "Found: $INSTANCE_COUNT"
+            echo "$INSTANCE_IDS"
+            exit 1
+          fi
+
+          EC2_INSTANCE_ID=$(echo "$INSTANCE_IDS" | jq -r '.[0]')
+
+          echo "EC2_INSTANCE_ID=$EC2_INSTANCE_ID" >> "$GITHUB_ENV"
+
+          echo "Discovered Staging instance: $EC2_INSTANCE_ID"
+
+      # -----------------------------------
+      # Deploy with automatic rollback
+      # -----------------------------------
+      - name: Deploy to Staging EC2
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          IMAGE="$ECR_REGISTRY/lms-app:$IMAGE_TAG"
+
+          jq -n \
+            --arg instance "$EC2_INSTANCE_ID" \
+            --arg registry "$ECR_REGISTRY" \
+            --arg image "$IMAGE" \
+            --arg region "$AWS_REGION" \
+            '{
+              DocumentName: "AWS-RunShellScript",
+              InstanceIds: [$instance],
+              Parameters: {
+                commands: [
+                  "set -eu",
+                  "IMAGE=\u0027\($image)\u0027",
+                  "REGISTRY=\u0027\($registry)\u0027",
+                  "REGION=\u0027\($region)\u0027",
+                  "OLD_IMAGE=$(docker inspect lms-staging --format \u0027{{.Config.Image}}\u0027 2>/dev/null || true)",
+                  "aws ecr get-login-password --region \"$REGION\" | docker login --username AWS --password-stdin \"$REGISTRY\"",
+                  "docker pull \"$IMAGE\"",
+                  "docker rm -f lms-staging-previous 2>/dev/null || true",
+                  "if docker inspect lms-staging >/dev/null 2>&1; then docker stop lms-staging; docker rename lms-staging lms-staging-previous; fi",
+                  "if docker run -d --name lms-staging --restart unless-stopped -p 80:80 \"$IMAGE\"; then",
+                  "  for attempt in $(seq 1 12); do if curl -fsS http://localhost/ >/dev/null; then docker rm -f lms-staging-previous 2>/dev/null || true; echo Deployment successful; exit 0; fi; sleep 5; done",
+                  "fi",
+                  "echo New deployment failed; attempting rollback",
+                  "docker rm -f lms-staging 2>/dev/null || true",
+                  "if [ -n \"$OLD_IMAGE\" ]; then docker run -d --name lms-staging --restart unless-stopped -p 80:80 \"$OLD_IMAGE\"; else echo No previous image available; exit 1; fi",
+                  "for attempt in $(seq 1 12); do if curl -fsS http://localhost/ >/dev/null; then docker rm -f lms-staging-previous 2>/dev/null || true; echo Rollback successful; exit 1; fi; sleep 5; done",
+                  "echo Rollback health check failed; exit 1"
+                ]
+              }
+            }' > ssm-command.json
+
+          COMMAND_ID=$(aws ssm send-command \
+            --cli-input-json file://ssm-command.json \
+            --query 'Command.CommandId' \
+            --output text)
+
+          echo "COMMAND_ID=$COMMAND_ID" >> "$GITHUB_ENV"
+          echo "SSM Command ID: $COMMAND_ID"
+
+      # -----------------------------------
+      # Wait for deployment result
+      # -----------------------------------
+      - name: Wait for deployment
+        run: |
+          for attempt in $(seq 1 30); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query 'Status' \
+              --output text 2>/dev/null || true)
+
+            echo "Deployment status: $STATUS"
+
+            case "$STATUS" in
+              Success)
+                echo "Deployment completed successfully."
+                exit 0
+                ;;
+              Failed|Cancelled|TimedOut|DeliveryTimedOut|ExecutionTimedOut)
+                echo "Deployment failed."
+                exit 1
+                ;;
+            esac
+
+            sleep 5
+          done
+
+          echo "Deployment timed out."
+          exit 1
